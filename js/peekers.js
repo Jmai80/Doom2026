@@ -7,6 +7,7 @@
 import { player }                       from './player.js';
 import { isWall }                       from './map.js';
 import { state, stealTime }             from './state.js';
+import { LEVELS }                       from './levels.js';
 import { VIEW_W, VIEW_H, COL_W,
          NUM_RAYS, FOV, HALF_FOV }      from './constants.js';
 
@@ -229,129 +230,226 @@ export function renderPeekers(gfx, zBuffer) {
       alpha = 1 - fallT * 0.6;   // tonar samtidigt bort något
     }
 
-    drawStickFigure(gfx, screenX, VIEW_H / 2, spriteH, alpha, p, fallT);
+    drawEnemy(gfx, screenX, VIEW_H / 2, spriteH, alpha, p, fallT, perpDist);
   });
 }
 
-function drawStickFigure(gfx, cx, cy, h, alpha, p, fallT) {
+// ---------------------------------------------------------------------------
+//  Fiendens utseende — platta, skuggade former i samma stil som väggarna
+// ---------------------------------------------------------------------------
+//
+// Vanlig fiende: en gråbent vätte i sliten rock. Boss: en röd demon med horn.
+// Ljuset kommer från vänster: vänster sida och vänstra lemmar får den ljusa
+// tonen, höger sida den mörka (samma knep som väggarnas side0/side1).
+// Kroppen mörknar i banans dimma precis som väggarna, men ögonen lyser alltid.
+
+const LOOK = {
+  vanlig: {
+    hud:   [0xb9b49a, 0x878266],   // ljus, mörk
+    rock:  [0x5a4636, 0x3d2f25],
+    byxor: [0x3a3a40, 0x26262b],
+    ogon:  0xffd23a,
+    glod:  0xff8844,
+    axel:  0.13, midja: 0.085,
+  },
+  boss: {
+    hud:   [0xd6452f, 0x9a2c1c],
+    rock:  [0x6a1a14, 0x4a110d],
+    byxor: [0x2b1512, 0x1c0d0b],
+    ogon:  0xfff07a,
+    glod:  0xff2020,
+    axel:  0.17, midja: 0.10,
+  },
+};
+
+// Avståndsdimma som för väggarna, men aldrig helt svart så fienden syns.
+function dimma(color, dist) {
+  const lv  = LEVELS[state.currentLevel] ?? {};
+  const fog = Math.max(0.35, 1 - dist / (lv.fogDist ?? 10));
+  const r = Math.round(((color >> 16) & 0xff) * fog);
+  const g = Math.round(((color >> 8)  & 0xff) * fog);
+  const b = Math.round(( color        & 0xff) * fog);
+  return (r << 16) | (g << 8) | b;
+}
+
+// En lem som en tjock fylld stav med runda leder.
+function lem(gfx, x1, y1, x2, y2, w, color, alpha) {
+  const dx = x2 - x1, dy = y2 - y1;
+  const len = Math.hypot(dx, dy) || 1;
+  const nx = -dy / len * w / 2, ny = dx / len * w / 2;
+  gfx.fillStyle(color, alpha);
+  gfx.fillPoints([
+    { x: x1 + nx, y: y1 + ny }, { x: x2 + nx, y: y2 + ny },
+    { x: x2 - nx, y: y2 - ny }, { x: x1 - nx, y: y1 - ny },
+  ], true);
+  gfx.fillCircle(x1, y1, w / 2);
+  gfx.fillCircle(x2, y2, w / 2);
+}
+
+function drawEnemy(gfx, cx, cy, h, alpha, p, fallT, dist) {
+  const L = p.boss ? LOOK.boss : LOOK.vanlig;
+  const t = c => dimma(c, dist);
   const footY = cy + h * 0.42;
 
-  // Dödsanimation: rotera hela figuren kring fotpunkten, 0 → 90°.
+  // Dödsanimation: hela figuren faller bakåt kring fotpunkten, 0 → 90°.
   gfx.save();
   gfx.translateCanvas(cx, footY);
   gfx.rotateCanvas(fallT * Math.PI / 2);
   gfx.translateCanvas(-cx, -footY);
 
-  const headR  = h * 0.12;
-  const headY  = cy - h * 0.22;
-  const neckY  = headY + headR;
-  const waistY = cy + h * 0.10;
-  let   lw     = Math.max(1.5, h * 0.045);
-
-  const bodyColor = p.boss ? 0xd6452f : 0xf2ede6;
-  if (p.boss) lw *= 1.6;
-
-  // --- Gånganimation -------------------------------------------------------
-  // Benen/armarna svänger i takt med sidledsglidet. speedFactor följer
-  // glidets faktiska hastighet (derivatan av sin är cos) så stegen
-  // saktar in naturligt i vändlägena där dockan momentant står stilla.
+  // --- Gång: samma takt som sidledsglidet ---------------------------------
   const aiming = p.boss && p.aimTimer > 0;
   const moving = p.swayAxis !== null && !aiming && p.state === 'active';
   const speedFactor = moving ? Math.abs(Math.cos(p.swayT)) : 0;
-  const walkPhase   = p.swayT * 3;                     // stegtakt > glidtakt
-  const swing       = Math.sin(walkPhase) * 0.55 * speedFactor;
+  const walkPhase   = p.swayT * 3;
+  const swing       = Math.sin(walkPhase) * 0.35 * speedFactor;
+  const bob         = Math.abs(Math.sin(walkPhase)) * h * 0.012 * speedFactor;
 
-  const legLen = footY - waistY;
-  const armLen = h * 0.26;
-  const shoulderY = neckY + (waistY - neckY) * 0.15;
+  const hipY      = cy + h * 0.08 - bob;
+  const shoulderY = cy - h * 0.13 - bob;
+  const headR     = h * (p.boss ? 0.105 : 0.095);
+  const headY     = shoulderY - headR * 1.05;
+  const axel  = h * L.axel;
+  const midja = h * L.midja;
 
-  // Vinklar från lodrätt: vilospridning ± gångsvängning
-  const leg1 =  0.22 + swing;
-  const leg2 = -0.22 - swing;
-  // Armar i motfas mot benen (naturlig gång). Boss som siktar: armarna upp.
-  let arm1 =  0.15 - swing * 0.8;
-  let arm2 = -0.15 + swing * 0.8;
-  if (aiming) { arm1 = 1.9; arm2 = -1.9; }             // höjda armar = telegraf
+  // --- Glöd bakom figuren ---------------------------------------------------
+  let glowA = alpha * (p.boss ? 0.28 : 0.14);
+  let glowR = headR * 2.1;
+  if (aiming) {
+    const pulse = 0.5 + 0.5 * Math.sin(Date.now() / 60);
+    glowA = alpha * (0.35 + 0.45 * pulse);
+    glowR = headR * (2.0 + 0.6 * pulse);
+  }
+  gfx.fillStyle(L.glod, glowA);
+  gfx.fillCircle(cx, (headY + hipY) / 2, glowR);
 
-  // --- Glöd ----------------------------------------------------------------
-  let glowColor = 0xff8844, glowAlpha = alpha * 0.22, glowExtra = 3;
+  // --- Ben: lår + smalben med knäböj, kängor ------------------------------
+  const benW = h * 0.06;
+  const halvBen = (footY - hipY) / 2;
+  const ben = (sida, vinkel, ton) => {
+    const hx = cx + sida * midja * 0.65;
+    const kx = hx + Math.sin(vinkel) * halvBen, ky = hipY + Math.cos(vinkel) * halvBen;
+    const fx = kx + Math.sin(vinkel * 0.35) * halvBen, fy = ky + Math.cos(vinkel * 0.35) * halvBen;
+    lem(gfx, hx, hipY, kx, ky, benW, t(L.byxor[ton]), alpha);
+    lem(gfx, kx, ky, fx, fy, benW * 0.9, t(L.byxor[ton]), alpha);
+    gfx.fillStyle(t(0x1a1410), alpha);                       // känga
+    gfx.fillRoundedRect(fx - benW * 0.7, fy - benW * 0.35, benW * 1.5, benW * 0.75, benW * 0.3);
+  };
+  ben(-1,  0.12 + swing, 0);
+  ben( 1, -0.12 - swing, 1);
+
+  // --- Bål: trapets i två toner, rockskört och bälte -----------------------
+  const halsY = shoulderY;
+  gfx.fillStyle(t(L.rock[0]), alpha);
+  gfx.fillPoints([
+    { x: cx - axel, y: halsY }, { x: cx, y: halsY - h * 0.01 },
+    { x: cx, y: hipY + h * 0.06 }, { x: cx - midja * 1.1, y: hipY + h * 0.06 },
+  ], true);
+  gfx.fillStyle(t(L.rock[1]), alpha);
+  gfx.fillPoints([
+    { x: cx, y: halsY - h * 0.01 }, { x: cx + axel, y: halsY },
+    { x: cx + midja * 1.1, y: hipY + h * 0.06 }, { x: cx, y: hipY + h * 0.06 },
+  ], true);
+  // Axelpartier i hudton (boss: taggiga axlar)
   if (p.boss) {
-    glowColor = 0xff2020;
-    glowAlpha = alpha * 0.35;
-    if (aiming) {
-      const pulse = 0.5 + 0.5 * Math.sin(Date.now() / 60);
-      glowAlpha = alpha * (0.4 + 0.5 * pulse);
-      glowExtra = 5 + 3 * pulse;
+    for (const s of [-1, 1]) {
+      gfx.fillStyle(t(s < 0 ? L.hud[0] : L.hud[1]), alpha);
+      gfx.fillTriangle(cx + s * axel * 0.55, halsY, cx + s * axel * 1.05, halsY,
+                       cx + s * axel * 1.0,  halsY - h * 0.07);
     }
   }
-  gfx.lineStyle(lw + glowExtra, glowColor, glowAlpha);
-  gfx.strokeCircle(cx, headY, headR + glowExtra);
+  // Bälte med spänne
+  gfx.fillStyle(t(0x15100c), alpha);
+  gfx.fillRect(cx - midja * 1.05, hipY - h * 0.015, midja * 2.1, h * 0.03);
+  gfx.fillStyle(t(p.boss ? 0xe8b84a : 0x9a8a6a), alpha);
+  gfx.fillRect(cx - h * 0.018, hipY - h * 0.017, h * 0.036, h * 0.034);
 
-  // --- Huvud ---------------------------------------------------------------
-  gfx.fillStyle(bodyColor, alpha);
+  // --- Armar: överarm + underarm med armbåge, klor ------------------------
+  const armW = h * 0.05;
+  const halvArm = h * 0.13;
+  const arm = (sida, vinkel, ton) => {
+    const sx = cx + sida * axel * 0.9, sy = halsY + h * 0.02;
+    let ex, ey, hx, hy;
+    if (aiming) {
+      // Bossen höjer armarna rakt upp — tydlig varning innan skottet
+      ex = sx + sida * halvArm * 0.35; ey = sy - halvArm * 0.9;
+      hx = ex + sida * halvArm * 0.15; hy = ey - halvArm * 0.95;
+    } else {
+      ex = sx + Math.sin(vinkel) * halvArm; ey = sy + Math.cos(vinkel) * halvArm;
+      const v2 = vinkel * 0.5 + sida * 0.06;                 // lätt böjd armbåge
+      hx = ex + Math.sin(v2) * halvArm; hy = ey + Math.cos(v2) * halvArm;
+    }
+    lem(gfx, sx, sy, ex, ey, armW, t(L.rock[ton]), alpha);  // ärm
+    lem(gfx, ex, ey, hx, hy, armW * 0.8, t(L.hud[ton]), alpha);
+    // Tre klor
+    gfx.fillStyle(t(0xe8e0c8), alpha);
+    const dir = aiming ? -1 : 1;
+    for (const k of [-1, 0, 1]) {
+      const bx = hx + k * armW * 0.3;
+      gfx.fillTriangle(bx - armW * 0.13, hy, bx + armW * 0.13, hy,
+                       bx + k * armW * 0.12, hy + dir * armW * 0.75);
+    }
+  };
+  arm(-1, -0.12 - swing * 0.6, 0);
+  arm( 1,  0.12 - swing * 0.6, 1);
+
+  // --- Huvud ----------------------------------------------------------------
+  // Spetsiga öron (vanlig) eller böjda horn (boss)
+  for (const s of [-1, 1]) {
+    gfx.fillStyle(t(s < 0 ? L.hud[0] : L.hud[1]), alpha);
+    if (p.boss) {
+      gfx.fillTriangle(cx + s * headR * 0.45, headY - headR * 0.6,
+                       cx + s * headR * 0.95, headY - headR * 0.25,
+                       cx + s * headR * 1.35, headY - headR * 1.9);
+      gfx.fillStyle(t(0xe8dcc0), alpha);                       // ljusa hornspetsar
+      gfx.fillTriangle(cx + s * headR * 1.08, headY - headR * 1.3,
+                       cx + s * headR * 1.22, headY - headR * 1.25,
+                       cx + s * headR * 1.35, headY - headR * 1.9);
+    } else {
+      gfx.fillTriangle(cx + s * headR * 0.8, headY - headR * 0.2,
+                       cx + s * headR * 0.85, headY + headR * 0.3,
+                       cx + s * headR * 1.6,  headY - headR * 0.55);
+    }
+  }
+  // Skalle: ljus vänsterhalva, mörk högerhalva, käke under
+  gfx.fillStyle(t(L.hud[1]), alpha);
   gfx.fillCircle(cx, headY, headR);
+  gfx.fillStyle(t(L.hud[0]), alpha);
+  gfx.slice(cx, headY, headR, Math.PI * 0.5, Math.PI * 1.5, false);
+  gfx.fillPath();
+  gfx.fillStyle(t(L.hud[1]), alpha);
+  gfx.fillRoundedRect(cx - headR * 0.62, headY + headR * 0.35, headR * 1.24, headR * 0.8, headR * 0.3);
 
-  // --- Surt ansikte: ögon, arga ögonbryn, nedåtböjd mun --------------------
-  // Mörkt mot ljus kropp, ljust mot bossens röda
-  const faceColor = p.boss ? 0x1a0a08 : 0x14110e;
-  const eyeR  = Math.max(0.8, headR * 0.14);
-  const eyeDX = headR * 0.38;
-  const eyeY  = headY - headR * 0.12;
-  gfx.fillStyle(faceColor, alpha);
-  gfx.fillCircle(cx - eyeDX, eyeY, eyeR);
-  gfx.fillCircle(cx + eyeDX, eyeY, eyeR);
+  // Ögonhålor, lysande ögon (påverkas inte av dimman)
+  const eyeDX = headR * 0.4, eyeY = headY - headR * 0.05;
+  gfx.fillStyle(0x0a0606, alpha);
+  gfx.fillEllipse(cx - eyeDX, eyeY, headR * 0.5, headR * 0.34);
+  gfx.fillEllipse(cx + eyeDX, eyeY, headR * 0.5, headR * 0.34);
+  gfx.fillStyle(L.ogon, alpha * 0.35);
+  gfx.fillCircle(cx - eyeDX, eyeY, headR * 0.26);
+  gfx.fillCircle(cx + eyeDX, eyeY, headR * 0.26);
+  gfx.fillStyle(L.ogon, alpha);
+  gfx.fillCircle(cx - eyeDX, eyeY, headR * 0.12);
+  gfx.fillCircle(cx + eyeDX, eyeY, headR * 0.12);
 
-  const faceLw = Math.max(1, headR * 0.13);
-  gfx.lineStyle(faceLw, faceColor, alpha);
-
-  // Ögonbryn: \ / — vinklade inåt-nedåt för surhet
-  gfx.beginPath();
-  gfx.moveTo(cx - eyeDX - headR * 0.25, eyeY - headR * 0.42);
-  gfx.lineTo(cx - eyeDX + headR * 0.18, eyeY - headR * 0.20);
-  gfx.moveTo(cx + eyeDX + headR * 0.25, eyeY - headR * 0.42);
-  gfx.lineTo(cx + eyeDX - headR * 0.18, eyeY - headR * 0.20);
-  gfx.strokePath();
-
-  // Mun: båge som buktar uppåt (∩) = klassisk sur min
-  const mouthR = headR * 0.42;
-  gfx.beginPath();
-  gfx.arc(cx, headY + headR * 0.78, mouthR, Math.PI * 1.22, Math.PI * 1.78);
-  gfx.strokePath();
-
-  // --- Kropp och lemmar ----------------------------------------------------
-  gfx.lineStyle(lw, bodyColor, alpha);
-
-  // Horn (endast boss)
-  if (p.boss) {
-    gfx.beginPath();
-    gfx.moveTo(cx - headR * 0.6, headY - headR * 0.7);
-    gfx.lineTo(cx - headR * 1.2, headY - headR * 1.8);
-    gfx.moveTo(cx + headR * 0.6, headY - headR * 0.7);
-    gfx.lineTo(cx + headR * 1.2, headY - headR * 1.8);
-    gfx.strokePath();
+  // Arga ögonbryn som fyllda kilar
+  gfx.fillStyle(t(0x1a0e0a), alpha);
+  for (const s of [-1, 1]) {
+    gfx.fillTriangle(cx + s * headR * 0.08, eyeY - headR * 0.2,
+                     cx + s * headR * 0.75, eyeY - headR * 0.48,
+                     cx + s * headR * 0.7,  eyeY - headR * 0.3);
   }
 
-  // Kropp
-  gfx.beginPath();
-  gfx.moveTo(cx, neckY);
-  gfx.lineTo(cx, waistY);
-  gfx.strokePath();
-
-  // Armar — svänger i motfas mot benen (vinkel 0 = rakt ned)
-  gfx.beginPath();
-  gfx.moveTo(cx, shoulderY);
-  gfx.lineTo(cx + Math.sin(arm1) * armLen, shoulderY + Math.cos(arm1) * armLen);
-  gfx.moveTo(cx, shoulderY);
-  gfx.lineTo(cx + Math.sin(arm2) * armLen, shoulderY + Math.cos(arm2) * armLen);
-  gfx.strokePath();
-
-  // Ben
-  gfx.beginPath();
-  gfx.moveTo(cx, waistY);
-  gfx.lineTo(cx + Math.sin(leg1) * legLen, waistY + Math.cos(leg1) * legLen);
-  gfx.moveTo(cx, waistY);
-  gfx.lineTo(cx + Math.sin(leg2) * legLen, waistY + Math.cos(leg2) * legLen);
-  gfx.strokePath();
+  // Mun med tänder
+  const munY = headY + headR * 0.62, munW = headR * 0.75;
+  gfx.fillStyle(0x140808, alpha);
+  gfx.fillRect(cx - munW / 2, munY - headR * 0.1, munW, headR * 0.26);
+  gfx.fillStyle(t(0xf0ead8), alpha);
+  for (let i = 0; i < 4; i++) {
+    const tx = cx - munW / 2 + munW * (i + 0.5) / 4;
+    gfx.fillTriangle(tx - munW * 0.08, munY - headR * 0.1, tx + munW * 0.08, munY - headR * 0.1,
+                     tx, munY + headR * 0.06);
+  }
 
   gfx.restore();
 }
